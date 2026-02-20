@@ -195,7 +195,9 @@ def call_sglang(
     max_tokens=None,
 ) -> str:
     """Send a batch of prompts to sglang /v1/completions."""
-    client = OpenAI(base_url=f"http://{server_address}/v1", api_key="None")
+    # client = OpenAI(base_url=f"http://{server_address}/v1", api_key="None")
+    client = OpenAI(base_url=f"http://{server_address}/v1", api_key="eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJpc3MiOiAiemlsaW4ta2V5LTEyMyIsICJpYXQiOiAxNzU3NTU0NzUxLCAiZXhwIjogMTc4OTA5MDc1MX0.2iTg0MSLlD92H-28LZ_PCQG7RQNeF5X1O6IYHp8_u-c",
+    timeout=1200)
 
     messages = data["conversations"]
     regenerated_messages = []

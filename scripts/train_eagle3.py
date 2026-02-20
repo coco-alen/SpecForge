@@ -293,6 +293,7 @@ def build_target_model(
                 cache_dir=args.model_download_dir,
                 **target_model_kwargs,
                 trust_remote_code=args.trust_remote_code,
+                # attn_implementation="flash_attention_2"
             )
 
         # set the aux hidden states layers
@@ -795,6 +796,16 @@ def main():
         sharding_strategy=ShardingStrategy.SHARD_GRAD_OP,
         process_group=dist.group.WORLD,  # the draft model should run dp for all processes
     )
+    # target_model.model = FSDP(
+    #     target_model.model,
+    #     use_orig_params=True,
+    #     mixed_precision=MixedPrecision(
+    #         param_dtype=torch.bfloat16,
+    #         buffer_dtype=torch.bfloat16,
+    #     ),
+    #     sharding_strategy=ShardingStrategy.SHARD_GRAD_OP,
+    #     process_group=dist.group.WORLD,  # the draft model should run dp for all processes
+    # )
     print_with_rank("Initialized Eagle3 FSDP model")
 
     # ================================================
