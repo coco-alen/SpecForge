@@ -281,6 +281,7 @@ class HFDFlashTargetModel(DFlashTargetModel):
             cache_dir=cache_dir,
             output_hidden_states=True,
             trust_remote_code=trust_remote_code,
+            attn_implementation="flash_attention_2",
             **device_kwargs,
             **kwargs,
         ).eval()

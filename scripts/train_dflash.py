@@ -635,9 +635,7 @@ def main():
                 input_ids, attention_mask, loss_mask
             )
             hidden_states = target_output.hidden_states.cuda().clone()  # Ensure on GPU
-            del target_output
-            torch.cuda.empty_cache()
-            
+
             if _is_first_step:
                 log_tensor_memory("hidden_states", hidden_states)
                 log_cuda_memory("after target_model.generate_dflash_data")
