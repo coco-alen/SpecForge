@@ -228,6 +228,15 @@ def parse_args():
         default=1,
         help="The size of the tensor parallel for the target model",
     )
+    optimization_group.add_argument(
+        "--lm-head-chunk-size",
+        type=int,
+        default=0,
+        help="Chunk size for lm_head + CE loss computation. "
+        "When > 0, processes sequence in chunks to avoid materializing "
+        "full [bsz, seq_len, vocab_size] logits tensor. "
+        "Recommended: 256-1024 for large vocab models. 0 disables chunking.",
+    )
 
     tracker_group = parser.add_argument_group("tracker")
     TrackerArgs.add_args(tracker_group)
@@ -550,6 +559,7 @@ def main():
         random_anchor=args.random_anchor,
         num_anchors=args.num_anchors,
         loss_decay_gamma=args.loss_decay_gamma,
+        lm_head_chunk_size=args.lm_head_chunk_size,
     )
 
     dflash_model = FSDP(

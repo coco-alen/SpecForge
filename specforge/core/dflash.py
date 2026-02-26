@@ -6,6 +6,7 @@ from typing import Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from specforge.modeling.draft.dflash import DFlashDraftModel
 
@@ -33,6 +34,7 @@ class OnlineDFlashModel(nn.Module):
         random_anchor: bool = False,
         num_anchors: int = 512,
         loss_decay_gamma: Optional[float] = None,
+        lm_head_chunk_size: int = 0,
     ):
         super().__init__()
         self.draft_model = draft_model
@@ -44,6 +46,7 @@ class OnlineDFlashModel(nn.Module):
         self.random_anchor = random_anchor
         self.num_anchors = num_anchors
         self.loss_decay_gamma = loss_decay_gamma
+        self.lm_head_chunk_size = lm_head_chunk_size
 
         self._cached_block_mask: Optional[BlockMask] = None
         self._cached_seq_len: Optional[int] = None
@@ -317,47 +320,82 @@ class OnlineDFlashModel(nn.Module):
             dflash_loss_weights = dflash_loss_weights.unsqueeze(0)
         combined_mask = loss_mask * dflash_loss_weights
 
+        if self.lm_head_chunk_size > 0 and effective_len > self.lm_head_chunk_size:
+            loss, accuracy = self._chunked_lm_loss(
+                hidden, input_ids, loss_mask, combined_mask, effective_len, block_ids
+            )
+        else:
+            loss, accuracy = self._full_lm_loss(
+                hidden, input_ids, loss_mask, combined_mask, effective_len, block_ids
+            )
+
+        return loss, accuracy
+
+    def _compute_acceptance_accuracy(
+        self,
+        preds_all: torch.Tensor,
+        input_ids: torch.Tensor,
+        loss_mask: torch.Tensor,
+        effective_len: int,
+        block_ids: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Compute block-wise acceptance rate metric."""
+        bsz = input_ids.shape[0]
+        correct_all = (preds_all == input_ids).float()
+        bs = self.block_size
+        n_blocks = effective_len // bs
+
+        try:
+            if block_ids is not None:
+                correct_blocks = correct_all.reshape(bsz, n_blocks, bs)
+                loss_mask_blocks = loss_mask.reshape(bsz, n_blocks, bs)
+            else:
+                if n_blocks > 1:
+                    correct_blocks = correct_all[:, bs:].reshape(
+                        bsz, n_blocks - 1, bs
+                    )
+                    loss_mask_blocks = loss_mask[:, bs:].reshape(
+                        bsz, n_blocks - 1, bs
+                    )
+                else:
+                    raise ValueError("Only one block")
+
+            correct_pred = correct_blocks[:, :, 1:]
+            loss_mask_pred = loss_mask_blocks[:, :, 1:]
+
+            block_valid = (loss_mask_pred.sum(dim=2) == (bs - 1)).float()
+            correct_pred = correct_pred * loss_mask_pred
+            cumulative_correct = correct_pred.cumprod(dim=2)
+
+            acceptance_lengths = cumulative_correct.sum(dim=2)
+            acceptance_lengths = (acceptance_lengths * block_valid).sum(dim=1)
+            total_blocks_sum = block_valid.sum(dim=1).sum().clamp_min(1)
+            avg_accept_length = acceptance_lengths.sum() / total_blocks_sum
+            accuracy = avg_accept_length / (bs - 1)
+        except Exception:
+            valid_mask = (loss_mask > 0.5).reshape(-1)
+            correct_flat = correct_all.reshape(-1)[valid_mask]
+            accuracy = correct_flat.mean() if correct_flat.numel() > 0 else 0.0
+
+        return accuracy
+
+    def _full_lm_loss(
+        self,
+        hidden: torch.Tensor,
+        input_ids: torch.Tensor,
+        loss_mask: torch.Tensor,
+        combined_mask: torch.Tensor,
+        effective_len: int,
+        block_ids: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Original non-chunked lm_head + loss computation."""
         logits = self.lm_head(hidden)
 
-        # Compute inference-aligned acceptance rate (completion tokens only)
         with torch.no_grad():
             preds_all = logits.argmax(dim=-1)
-            correct_all = (preds_all == input_ids).float()
-
-            bs = self.block_size
-            n_blocks = effective_len // bs
-
-            try:
-                if block_ids is not None:
-                    correct_blocks = correct_all.reshape(bsz, n_blocks, bs)
-                    loss_mask_blocks = loss_mask.reshape(bsz, n_blocks, bs)
-                else:
-                    if n_blocks > 1:
-                        correct_blocks = correct_all[:, bs:].reshape(
-                            bsz, n_blocks - 1, bs
-                        )
-                        loss_mask_blocks = loss_mask[:, bs:].reshape(
-                            bsz, n_blocks - 1, bs
-                        )
-                    else:
-                        raise ValueError("Only one block")
-
-                correct_pred = correct_blocks[:, :, 1:]
-                loss_mask_pred = loss_mask_blocks[:, :, 1:]
-
-                block_valid = (loss_mask_pred.sum(dim=2) == (bs - 1)).float()
-                correct_pred = correct_pred * loss_mask_pred
-                cumulative_correct = correct_pred.cumprod(dim=2)
-
-                acceptance_lengths = cumulative_correct.sum(dim=2)
-                acceptance_lengths = (acceptance_lengths * block_valid).sum(dim=1)
-                total_blocks_sum = block_valid.sum(dim=1).sum().clamp_min(1)
-                avg_accept_length = acceptance_lengths.sum() / total_blocks_sum
-                accuracy = avg_accept_length / (bs - 1)
-            except Exception:
-                valid_mask = (loss_mask > 0.5).reshape(-1)
-                correct_flat = correct_all.reshape(-1)[valid_mask]
-                accuracy = correct_flat.mean() if correct_flat.numel() > 0 else 0.0
+            accuracy = self._compute_acceptance_accuracy(
+                preds_all, input_ids, loss_mask, effective_len, block_ids
+            )
 
         logits_flat = logits.reshape(-1, logits.size(-1))
         labels_flat = input_ids.reshape(-1)
@@ -376,6 +414,67 @@ class OnlineDFlashModel(nn.Module):
         else:
             loss = F.cross_entropy(active_logits, active_labels)
 
+        return loss, accuracy
+
+    def _chunked_lm_loss(
+        self,
+        hidden: torch.Tensor,
+        input_ids: torch.Tensor,
+        loss_mask: torch.Tensor,
+        combined_mask: torch.Tensor,
+        effective_len: int,
+        block_ids: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Chunked lm_head + loss: avoids materializing full [bsz, seq, vocab] logits.
+
+        Processes the sequence in chunks of lm_head_chunk_size. Each chunk uses
+        gradient checkpointing so logits are recomputed (not stored) during backward.
+        Peak logits memory: O(chunk_size * vocab_size) instead of O(seq_len * vocab_size).
+        """
+        chunk_size = self.lm_head_chunk_size
+
+        # 1. Accuracy: compute argmax per chunk (no_grad, no memory concern)
+        with torch.no_grad():
+            preds_chunks = []
+            for start in range(0, effective_len, chunk_size):
+                end = min(start + chunk_size, effective_len)
+                chunk_logits = self.lm_head(hidden[:, start:end, :])
+                preds_chunks.append(chunk_logits.argmax(dim=-1))
+            preds_all = torch.cat(preds_chunks, dim=1)
+            accuracy = self._compute_acceptance_accuracy(
+                preds_all, input_ids, loss_mask, effective_len, block_ids
+            )
+
+        # 2. Loss: chunked with gradient checkpointing
+        total_loss = torch.tensor(0.0, device=hidden.device)
+        total_weight = torch.tensor(0.0, device=hidden.device)
+
+        def _chunk_ce(h_chunk, labels_chunk, weights_chunk):
+            logits_chunk = self.lm_head(h_chunk)
+            logits_flat = logits_chunk.reshape(-1, logits_chunk.size(-1))
+            labels_flat = labels_chunk.reshape(-1)
+            weights_flat = weights_chunk.reshape(-1)
+            active = weights_flat > 1e-6
+            if not active.any():
+                return logits_flat.sum() * 0, weights_flat.sum() * 0
+            per_token = F.cross_entropy(
+                logits_flat[active], labels_flat[active], reduction="none"
+            )
+            return (per_token * weights_flat[active]).sum(), weights_flat[active].sum()
+
+        for start in range(0, effective_len, chunk_size):
+            end = min(start + chunk_size, effective_len)
+            chunk_loss, chunk_weight = grad_checkpoint(
+                _chunk_ce,
+                hidden[:, start:end, :],
+                input_ids[:, start:end],
+                combined_mask[:, start:end],
+                use_reentrant=False,
+            )
+            total_loss = total_loss + chunk_loss
+            total_weight = total_weight + chunk_weight
+
+        loss = total_loss / total_weight.clamp_min(1e-8)
         return loss, accuracy
 
 
