@@ -24,7 +24,7 @@ from datasets import load_dataset
 from specforge.args import SGLangBackendArgs, TrackerArgs
 from specforge.core.dflash import OnlineDFlashModel
 from specforge.data import build_eagle3_dataset, prepare_dp_dataloaders
-from specforge.distributed import destroy_distributed, get_dp_group, init_distributed
+from specforge.distributed import destroy_distributed, get_dp_group, get_tp_group, init_distributed
 from specforge.modeling.draft.dflash import DFlashDraftModel
 from specforge.modeling.target.dflash_target_model import (
     DFlashTargetModel,
@@ -34,6 +34,82 @@ from specforge.modeling.target.target_utils import TargetEmbeddingsAndHead
 from specforge.optimizer import BF16Optimizer
 from specforge.tracker import create_tracker
 from specforge.utils import get_last_checkpoint, print_on_rank0, print_with_rank
+
+
+# ────────────────────────────────────────────────────────────────
+# Memory profiling utilities
+# ────────────────────────────────────────────────────────────────
+
+def _mb(bytes_val: int) -> float:
+    return bytes_val / 1024 ** 2
+
+
+def log_cuda_memory(tag: str, rank_only: int = 0) -> None:
+    """Print current / peak CUDA memory at a labelled checkpoint (rank 0 only)."""
+    if not torch.cuda.is_available():
+        return
+    if dist.is_available() and dist.is_initialized() and dist.get_rank() != rank_only:
+        return
+    allocated  = _mb(torch.cuda.memory_allocated())
+    reserved   = _mb(torch.cuda.memory_reserved())
+    peak_alloc = _mb(torch.cuda.max_memory_allocated())
+    peak_res   = _mb(torch.cuda.max_memory_reserved())
+    logging.getLogger(__name__).info(
+        f"[VRAM | {tag}] "
+        f"allocated={allocated:.1f} MB  reserved={reserved:.1f} MB  "
+        f"peak_alloc={peak_alloc:.1f} MB  peak_res={peak_res:.1f} MB"
+    )
+
+
+def log_model_memory(name: str, model: torch.nn.Module, rank_only: int = 0) -> None:
+    """Print parameter + gradient memory for a given model (rank 0 only)."""
+    if dist.is_available() and dist.is_initialized() and dist.get_rank() != rank_only:
+        return
+    param_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
+    grad_bytes  = sum(
+        p.grad.numel() * p.grad.element_size()
+        for p in model.parameters()
+        if p.grad is not None
+    )
+    logging.getLogger(__name__).info(
+        f"[MODEL MEM | {name}] "
+        f"params={_mb(param_bytes):.1f} MB  "
+        f"grads={_mb(grad_bytes):.1f} MB  "
+        f"total={_mb(param_bytes + grad_bytes):.1f} MB"
+    )
+
+
+def log_optimizer_memory(name: str, optimizer, rank_only: int = 0) -> None:
+    """Estimate optimizer state memory (rank 0 only)."""
+    if dist.is_available() and dist.is_initialized() and dist.get_rank() != rank_only:
+        return
+    state_bytes = 0
+    for state in optimizer.optimizer.state.values():
+        for v in state.values():
+            if isinstance(v, torch.Tensor):
+                state_bytes += v.numel() * v.element_size()
+    logging.getLogger(__name__).info(
+        f"[OPT MEM | {name}] optimizer_states={_mb(state_bytes):.1f} MB"
+    )
+
+
+def log_tensor_memory(name: str, tensor: torch.Tensor, rank_only: int = 0) -> None:
+    """Print memory of a single tensor (rank 0 only)."""
+    if dist.is_available() and dist.is_initialized() and dist.get_rank() != rank_only:
+        return
+    mb = _mb(tensor.numel() * tensor.element_size())
+    logging.getLogger(__name__).info(
+        f"[TENSOR | {name}] shape={tuple(tensor.shape)}  dtype={tensor.dtype}  size={mb:.1f} MB"
+    )
+
+
+def reset_peak_memory() -> None:
+    """Reset CUDA peak memory stats."""
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
+
+# ────────────────────────────────────────────────────────────────
 
 
 def parse_args():
@@ -106,6 +182,29 @@ def parse_args():
     training_group.add_argument("--warmup-ratio", type=float, default=0.04)
     training_group.add_argument("--max-grad-norm", type=float, default=1.0)
     training_group.add_argument("--accumulation-steps", type=int, default=1)
+    training_group.add_argument(
+        "--optimizer-type",
+        type=str,
+        default="adamw",
+        choices=["adamw", "adamw_8bit", "apollo"],
+        help="Optimizer type (default: adamw)",
+    )
+    training_group.add_argument(
+        "--optimizer-config",
+        type=str,
+        default=None,
+        help="Path to optimizer config JSON file (required for apollo)",
+    )
+    training_group.add_argument(
+        "--no-fp32-params",
+        action="store_true",
+        help="Disable FP32 master copy of parameters to save memory",
+    )
+    training_group.add_argument(
+        "--gradient-checkpointing",
+        action="store_true",
+        help="Enable gradient checkpointing to save memory (trades compute for memory)",
+    )
     training_group.add_argument("--seed", type=int, default=42)
     training_group.add_argument("--resume", action="store_true")
     training_group.add_argument(
@@ -193,6 +292,12 @@ def build_models(args) -> Tuple[DFlashTargetModel, DFlashDraftModel]:
     print_on_rank0(
         f"Draft model parameters: {sum(p.numel() for p in draft_model.parameters()):,}"
     )
+
+    # ── Memory checkpoint: after model loading ──
+    log_cuda_memory("after build_models")
+    if hasattr(target_model, "model"):
+        log_model_memory("target_model", target_model.model)
+    log_model_memory("draft_model", draft_model)
 
     return target_model, draft_model
 
@@ -329,6 +434,13 @@ def record_metrics(
     tracker.log(logdict, step=global_step)
 
 
+def get_dp_data_shard_from_tp(tensor: torch.Tensor) -> torch.Tensor:
+    """Shard batch data across TP ranks so each rank processes a unique portion."""
+    tp_size = dist.get_world_size(get_tp_group())
+    tp_rank = dist.get_rank(get_tp_group())
+    return tensor.chunk(tp_size, dim=0)[tp_rank]
+
+
 def main():
 
     logging.basicConfig(
@@ -351,6 +463,8 @@ def main():
     target_model, draft_model = build_models(args)
 
     draft_model_last_checkpoint = None
+    # ── Memory checkpoint 1: right after models are on GPU ──
+    log_cuda_memory("checkpoint-1: after build_models")
     if args.ckpt_dir is not None:
         if os.path.isdir(args.ckpt_dir):
             draft_model_last_checkpoint = args.ckpt_dir
@@ -401,6 +515,9 @@ def main():
     draft_model.mask_token_id = mask_token_id
     draft_model.config.dflash_config["mask_token_id"] = mask_token_id
     draft_model.config.dflash_config["target_layer_ids"] = draft_model.target_layer_ids
+    if args.gradient_checkpointing:
+        draft_model.gradient_checkpointing_enable()
+        print_on_rank0("Gradient checkpointing enabled for draft model")
     print_on_rank0(f"dflash_config: {draft_model.config.dflash_config}")
 
     train_dataloader, eval_dataloader = build_dataloader(args, tokenizer)
@@ -417,6 +534,11 @@ def main():
         device="cuda",
         trust_remote_code=args.trust_remote_code,
     )
+
+    # ── Memory checkpoint 2: after loading embed + lm_head ──
+    log_cuda_memory("checkpoint-2: after TargetEmbeddingsAndHead")
+    log_model_memory("embed_tokens", target_components.embed_tokens)
+    log_model_memory("lm_head", target_components.lm_head)
 
     dflash_model = OnlineDFlashModel(
         draft_model=draft_model,
@@ -441,13 +563,23 @@ def main():
     )
     print_with_rank("Initialized FSDP")
 
+    # ── Memory checkpoint 3: after FSDP wrapping ──
+    log_cuda_memory("checkpoint-3: after FSDP wrap")
+
     optimizer = BF16Optimizer(
         draft_model,
         lr=args.learning_rate,
         max_grad_norm=args.max_grad_norm,
         warmup_ratio=args.warmup_ratio,
         total_steps=total_steps,
+        use_fp32_params=not args.no_fp32_params,
+        optimizer_type=args.optimizer_type,
+        optimizer_config=args.optimizer_config,
     )
+
+    # ── Memory checkpoint 4: after optimizer init ──
+    log_cuda_memory("checkpoint-4: after optimizer init")
+    log_optimizer_memory("BF16Optimizer", optimizer)
 
     start_epoch = 0
     global_step = 0
@@ -483,14 +615,32 @@ def main():
                 continue
             global_step += 1
 
+            # ── Memory checkpoint 5: start of step (only first step) ──
+            _is_first_step = (global_step == (start_epoch * len(train_dataloader) + skip_steps + 1))
+            if _is_first_step:
+                reset_peak_memory()
+                log_cuda_memory("step-start (first step)")
+
             input_ids = data["input_ids"].cuda()
             attention_mask = data["attention_mask"].cuda()
             loss_mask = data["loss_mask"].cuda()
 
+            if _is_first_step:
+                log_tensor_memory("input_ids", input_ids)
+                log_tensor_memory("attention_mask", attention_mask)
+                log_tensor_memory("loss_mask", loss_mask)
+                log_cuda_memory("after data-to-GPU")
+
             target_output = target_model.generate_dflash_data(
                 input_ids, attention_mask, loss_mask
             )
-            hidden_states = target_output.hidden_states.cuda()  # Ensure on GPU
+            hidden_states = target_output.hidden_states.cuda().clone()  # Ensure on GPU
+            del target_output
+            torch.cuda.empty_cache()
+            
+            if _is_first_step:
+                log_tensor_memory("hidden_states", hidden_states)
+                log_cuda_memory("after target_model.generate_dflash_data")
 
             loss, accuracy = dflash_model(
                 input_ids=input_ids,
@@ -499,10 +649,21 @@ def main():
                 loss_mask=loss_mask,
             )
 
+            if _is_first_step:
+                log_cuda_memory("after dflash_model forward")
+
             (loss / args.accumulation_steps).backward()
+
+            if _is_first_step:
+                log_cuda_memory("after backward")
+                log_model_memory("draft_model (with grads)", draft_model)
 
             if global_step % args.accumulation_steps == 0:
                 optimizer.step()
+
+            if _is_first_step:
+                log_cuda_memory("after optimizer.step")
+                log_optimizer_memory("BF16Optimizer (after first step)", optimizer)
 
             if global_step % args.log_interval == 0:
                 loss_log = loss.clone()

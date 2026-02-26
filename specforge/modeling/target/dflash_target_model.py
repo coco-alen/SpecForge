@@ -17,7 +17,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import require_mlp_sync, require_mlp_tp_gather
 from transformers import AutoModelForCausalLM
 
-from specforge.distributed import get_tp_group
+from specforge.distributed import get_tp_device_mesh, get_tp_group
 from specforge.utils import padding
 
 from .sglang_backend import SGLangRunner
@@ -262,6 +262,18 @@ class HFDFlashTargetModel(DFlashTargetModel):
         trust_remote_code: bool = True,
         **kwargs,
     ) -> "HFDFlashTargetModel":
+        tp_size = get_tp_group().size()
+
+        if tp_size > 1:
+            device_kwargs = {
+                "tp_plan": "auto",
+                "tp_size": tp_size,
+                "device_mesh": get_tp_device_mesh(),
+            }
+        else:
+            device_kwargs = {
+                "device_map": device,
+            }
 
         target_model = AutoModelForCausalLM.from_pretrained(
             pretrained_model_name_or_path,
@@ -269,11 +281,9 @@ class HFDFlashTargetModel(DFlashTargetModel):
             cache_dir=cache_dir,
             output_hidden_states=True,
             trust_remote_code=trust_remote_code,
+            **device_kwargs,
             **kwargs,
         ).eval()
-
-        if device:
-            target_model = target_model.to(device)
 
         return cls(target_model)
 

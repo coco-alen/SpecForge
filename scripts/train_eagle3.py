@@ -165,6 +165,24 @@ def parse_args() -> Tuple[ArgumentParser, Namespace]:
     )
     training_group.add_argument("--seed", type=int, default=0)
     training_group.add_argument("--draft-accumulation-steps", type=int, default=1)
+    training_group.add_argument(
+        "--optimizer-type",
+        type=str,
+        default="adamw",
+        choices=["adamw", "adamw_8bit", "apollo"],
+        help="Optimizer type (default: adamw)",
+    )
+    training_group.add_argument(
+        "--optimizer-config",
+        type=str,
+        default=None,
+        help="Path to optimizer config JSON file (required for apollo)",
+    )
+    training_group.add_argument(
+        "--no-fp32-params",
+        action="store_true",
+        help="Disable FP32 master copy of parameters to save memory",
+    )
 
     # data processing type
     optimization_group = parser.add_argument_group("optimization")
@@ -817,6 +835,9 @@ def main():
         max_grad_norm=args.max_grad_norm,
         warmup_ratio=args.warmup_ratio,
         total_steps=args.total_steps,
+        use_fp32_params=not args.no_fp32_params,
+        optimizer_type=args.optimizer_type,
+        optimizer_config=args.optimizer_config,
     )
     print_with_rank("Initialized optimizer and scheduler")
 
