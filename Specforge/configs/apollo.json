@@ -1,0 +1,8 @@
+{
+    "rank": 256,
+    "proj": "random",
+    "scale_type": "channel",
+    "scale": 1,
+    "update_proj_gap": 200,
+    "proj_type": "std"
+}

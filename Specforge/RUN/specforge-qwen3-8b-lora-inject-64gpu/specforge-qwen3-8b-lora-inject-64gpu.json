@@ -1,0 +1,15 @@
+{
+ "job_name": "specforge-qwen3-8b-lora-inject-64gpu",
+ "job_type": "train",
+ "job_root_path": "/workspace/hanrui/syxin_old/Specforge/RUN/specforge-qwen3-8b-lora-inject-64gpu",
+ "workspace": "/workspace/hanrui/syxin_old/Specforge",
+ "world_size": 64,
+ "nnodes": 8,
+ "nproc_per_node": 8,
+ "has_job_collector": true,
+ "user_cmd": [
+  "bash",
+  "/workspace/hanrui/syxin_old/run_train_dflash_lora_inject.sh",
+  "8"
+ ]
+}

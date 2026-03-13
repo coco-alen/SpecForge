@@ -1,0 +1,360 @@
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  labels:
+    reclaimableByVolcano: 'true'
+    who: i-xinsiyang
+  name: qwen3-8b-sft
+  namespace: bg-agentic-coding
+spec:
+  maxRetry: 3
+  minAvailable: 4
+  plugins:
+    env: []
+    pytorch:
+    - --master=master
+    - --worker=worker
+    - --port=23456
+    - --port-skip-container=logcollector
+    ssh: []
+    svc: []
+  policies:
+  - action: RestartJob
+    events:
+    - PodEvicted
+    - PodFailed
+  priorityClassName: higher-priority-job
+  queue: bg-agentic-coding
+  schedulerName: volcano
+  tasks:
+  - minAvailable: 1
+    name: master
+    replicas: 1
+    template:
+      spec:
+        containers:
+        - args:
+          - -c
+          - export PATH="/root/.local/bin:${PATH}" && cd /workspace/hanrui/syxin_old/Specforge
+            && northlaunch --config /workspace/hanrui/syxin_old/Specforge/RUN/qwen3-8b-sft/qwen3-8b-sft.json
+          command:
+          - /bin/bash
+          - --norc
+          env:
+          - name: PYTHONNOUSERSITE
+            value: '1'
+          - name: HF_MODULES_CACHE
+            value: /tmp/hf_cache
+          - name: HF_HOME
+            value: /tmp/hf_home
+          - name: TRITON_CACHE_DIR
+            value: /tmp/triton
+          - name: VLLM_CACHE_ROOT
+            value: /tmp/vllm
+          - name: VLLM_CONFIG_ROOT
+            value: /tmp/vllm_config
+          - name: PYTHONPATH
+            value: /workspace/hanrui/syxin_old/Specforge:/workspace/hanrui/syxin_old/Specforge/Megatron-LM-240612:/workspace/hanrui/syxin_old/Specforge/StreamingDataset:/workspace/hanrui/syxin_old/Specforge/StreamingDataset:/workspace/hanrui/syxin_old/Specforge/ring-flash-attention:/workspace/hanrui/syxin_old/Specforge/megatron_patch/cu_extension/python:/workspace/hanrui/syxin_old/Specforge/third_party/flash-linear-attention:/workspace/hanrui/syxin_old/Specforge/third_party/Megatron-Energon
+          - name: TZ
+            value: UTC-8
+          - name: USER
+            value: root
+          - name: K8S_SERVER_HOST
+            value: 10.1.2.7:31000
+          - name: KUBERNETES_CONTAINER_RESOURCE_GPU
+            value: '8'
+          - name: NCCL_DEBUG
+            value: WARN
+          - name: NCCL_IB_QPS_PER_CONNECTION
+            value: '2'
+          - name: NCCL_SOCKET_IFNAME
+            value: bond0
+          - name: NCCL_IB_GID_INDEX
+            value: '3'
+          - name: NCCL_IB_TIMEOUT
+            value: '22'
+          - name: UCX_NET_DEVICES
+            value: mlx5_0:1
+          - name: CUDA_DEVICE_MAX_CONNECTIONS
+            value: '1'
+          - name: LOGLEVEL
+            value: ERROR
+          - name: DG_JIT_CACHE_DIR
+            value: /gpfs/users/wangguoteng/.deep_gemm
+          - name: NVSHMEM_HCA_LIST
+            value: mlx5_00,mlx5_01,mlx5_02,mlx5_03,mlx5_04,mlx5_05,mlx5_06,mlx5_07
+          - name: NCCL_IB_HCA
+            value: mlx5_00,mlx5_01,mlx5_02,mlx5_03,mlx5_04,mlx5_05,mlx5_06,mlx5_07
+          image: harbor.local.clusters/bp/megatron-bplm:25.03_fp8.ibgda.qwen3.next.fix_triton.fix_te.hf457.qwen3_vl
+          imagePullPolicy: IfNotPresent
+          name: master
+          resources:
+            limits:
+              memory: 1700Gi
+              nvidia.com/gpu: '8'
+              rdma/hca_shared_devices: '1'
+          volumeMounts:
+          - mountPath: /workspace
+            name: intern-pvc
+          - mountPath: /dev/shm
+            name: dshm
+          - mountPath: /tmp
+            name: tmp-dir
+          - mountPath: /var/log
+            name: shared-log-path
+          workingDir: /workspace/
+        - args:
+          - -c
+          - bash /root/check_filebeat.sh
+          command:
+          - /bin/bash
+          env:
+          - name: LOG_COLLECTOR_ENV_TAGS
+            value: __pod_name__|__pod_ip__|__namespace__|__node_name__|__node_ip__|__pod_mem__|__job_name__
+          - name: __pod_name__
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+          - name: __pod_ip__
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          - name: __namespace__
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.namespace
+          - name: __job_name__
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.labels['jobname']
+          - name: __node_name__
+            valueFrom:
+              fieldRef:
+                fieldPath: spec.nodeName
+          - name: __node_ip__
+            valueFrom:
+              fieldRef:
+                fieldPath: status.hostIP
+          - name: MAX_MEM
+            valueFrom:
+              resourceFieldRef:
+                containerName: logcollector
+                resource: limits.memory
+          image: harbor.local.clusters/bp/volces/logcollector:20241231-2
+          imagePullPolicy: IfNotPresent
+          livenessProbe:
+            exec:
+              command:
+              - sh
+              - -c
+              - "filebeat_num=`ps -ef 2>/dev/null | grep \"filebeat\" | grep -v \"\
+                grep\" | wc -l`\nif [ $filebeat_num -eq 0 ]; then\n  return 1\nfi\n"
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          name: logcollector
+          resources:
+            limits:
+              cpu: '1'
+              memory: 2Gi
+            requests:
+              cpu: '1'
+              memory: 2Gi
+          volumeMounts:
+          - mountPath: /usr/local/container/filebeat-7.12.0/etc/
+            name: log-collector-config
+            readOnly: true
+          - mountPath: /var/log
+            name: shared-log-path
+          - mountPath: /usr/local/container/filebeat-7.12.0/data
+            name: log-collector-data
+          - mountPath: /usr/local/container/filebeat-7.12.0/logs
+            name: log-collector-logs
+        dnsPolicy: ClusterFirstWithHostNet
+        hostNetwork: true
+        restartPolicy: Never
+        terminationGracePeriodSeconds: 10
+        volumes:
+        - name: intern-pvc
+          persistentVolumeClaim:
+            claimName: i-xinsiyang-y4zy0sik0a
+        - emptyDir:
+            medium: Memory
+          name: dshm
+        - configMap:
+            defaultMode: 420
+            name: bp-training-log-collector-config
+          name: log-collector-config
+        - emptyDir: {}
+          name: shared-log-path
+        - emptyDir: {}
+          name: log-collector-data
+        - emptyDir: {}
+          name: log-collector-logs
+        - emptyDir: {}
+          name: tmp-dir
+  - minAvailable: 3
+    name: worker
+    replicas: 3
+    template:
+      spec:
+        containers:
+        - args:
+          - -c
+          - export PATH="/root/.local/bin:${PATH}" && cd /workspace/hanrui/syxin_old/Specforge
+            && northlaunch --config /workspace/hanrui/syxin_old/Specforge/RUN/qwen3-8b-sft/qwen3-8b-sft.json
+          command:
+          - /bin/bash
+          - --norc
+          env:
+          - name: PYTHONNOUSERSITE
+            value: '1'
+          - name: HF_MODULES_CACHE
+            value: /tmp/hf_cache
+          - name: HF_HOME
+            value: /tmp/hf_home
+          - name: TRITON_CACHE_DIR
+            value: /tmp/triton
+          - name: VLLM_CACHE_ROOT
+            value: /tmp/vllm
+          - name: VLLM_CONFIG_ROOT
+            value: /tmp/vllm_config
+          - name: PYTHONPATH
+            value: /workspace/hanrui/syxin_old/Specforge:/workspace/hanrui/syxin_old/Specforge/Megatron-LM-240612:/workspace/hanrui/syxin_old/Specforge/StreamingDataset:/workspace/hanrui/syxin_old/Specforge/StreamingDataset:/workspace/hanrui/syxin_old/Specforge/ring-flash-attention:/workspace/hanrui/syxin_old/Specforge/megatron_patch/cu_extension/python:/workspace/hanrui/syxin_old/Specforge/third_party/flash-linear-attention:/workspace/hanrui/syxin_old/Specforge/third_party/Megatron-Energon
+          - name: TZ
+            value: UTC-8
+          - name: USER
+            value: root
+          - name: K8S_SERVER_HOST
+            value: 10.1.2.7:31000
+          - name: KUBERNETES_CONTAINER_RESOURCE_GPU
+            value: '8'
+          - name: NCCL_DEBUG
+            value: WARN
+          - name: NCCL_IB_QPS_PER_CONNECTION
+            value: '2'
+          - name: NCCL_SOCKET_IFNAME
+            value: bond0
+          - name: NCCL_IB_GID_INDEX
+            value: '3'
+          - name: NCCL_IB_TIMEOUT
+            value: '22'
+          - name: UCX_NET_DEVICES
+            value: mlx5_0:1
+          - name: CUDA_DEVICE_MAX_CONNECTIONS
+            value: '1'
+          - name: LOGLEVEL
+            value: ERROR
+          - name: DG_JIT_CACHE_DIR
+            value: /gpfs/users/wangguoteng/.deep_gemm
+          - name: NVSHMEM_HCA_LIST
+            value: mlx5_00,mlx5_01,mlx5_02,mlx5_03,mlx5_04,mlx5_05,mlx5_06,mlx5_07
+          - name: NCCL_IB_HCA
+            value: mlx5_00,mlx5_01,mlx5_02,mlx5_03,mlx5_04,mlx5_05,mlx5_06,mlx5_07
+          image: harbor.local.clusters/bp/megatron-bplm:25.03_fp8.ibgda.qwen3.next.fix_triton.fix_te.hf457.qwen3_vl
+          imagePullPolicy: IfNotPresent
+          name: master
+          resources:
+            limits:
+              memory: 1700Gi
+              nvidia.com/gpu: '8'
+              rdma/hca_shared_devices: '1'
+          volumeMounts:
+          - mountPath: /workspace
+            name: intern-pvc
+          - mountPath: /dev/shm
+            name: dshm
+          - mountPath: /tmp
+            name: tmp-dir
+          - mountPath: /var/log
+            name: shared-log-path
+          workingDir: /workspace/
+        - args:
+          - -c
+          - bash /root/check_filebeat.sh
+          command:
+          - /bin/bash
+          env:
+          - name: LOG_COLLECTOR_ENV_TAGS
+            value: __pod_name__|__pod_ip__|__namespace__|__node_name__|__node_ip__|__pod_mem__|__job_name__
+          - name: __pod_name__
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+          - name: __pod_ip__
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          - name: __namespace__
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.namespace
+          - name: __job_name__
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.labels['jobname']
+          - name: __node_name__
+            valueFrom:
+              fieldRef:
+                fieldPath: spec.nodeName
+          - name: __node_ip__
+            valueFrom:
+              fieldRef:
+                fieldPath: status.hostIP
+          - name: MAX_MEM
+            valueFrom:
+              resourceFieldRef:
+                containerName: logcollector
+                resource: limits.memory
+          image: harbor.local.clusters/bp/volces/logcollector:20241231-2
+          imagePullPolicy: IfNotPresent
+          livenessProbe:
+            exec:
+              command:
+              - sh
+              - -c
+              - "filebeat_num=`ps -ef 2>/dev/null | grep \"filebeat\" | grep -v \"\
+                grep\" | wc -l`\nif [ $filebeat_num -eq 0 ]; then\n  return 1\nfi\n"
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          name: logcollector
+          resources:
+            limits:
+              cpu: '1'
+              memory: 2Gi
+            requests:
+              cpu: '1'
+              memory: 2Gi
+          volumeMounts:
+          - mountPath: /usr/local/container/filebeat-7.12.0/etc/
+            name: log-collector-config
+            readOnly: true
+          - mountPath: /var/log
+            name: shared-log-path
+          - mountPath: /usr/local/container/filebeat-7.12.0/data
+            name: log-collector-data
+          - mountPath: /usr/local/container/filebeat-7.12.0/logs
+            name: log-collector-logs
+        dnsPolicy: ClusterFirstWithHostNet
+        hostNetwork: true
+        restartPolicy: Never
+        terminationGracePeriodSeconds: 10
+        volumes:
+        - name: intern-pvc
+          persistentVolumeClaim:
+            claimName: i-xinsiyang-y4zy0sik0a
+        - emptyDir:
+            medium: Memory
+          name: dshm
+        - configMap:
+            defaultMode: 420
+            name: bp-training-log-collector-config
+          name: log-collector-config
+        - emptyDir: {}
+          name: shared-log-path
+        - emptyDir: {}
+          name: log-collector-data
+        - emptyDir: {}
+          name: log-collector-logs
+        - emptyDir: {}
+          name: tmp-dir
+  ttlSecondsAfterFinished: 500

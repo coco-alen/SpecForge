@@ -1,0 +1,14 @@
+{
+ "job_name": "qwen3-8b-sft",
+ "job_type": "train",
+ "job_root_path": "/workspace/hanrui/syxin_old/Specforge/RUN/qwen3-8b-sft",
+ "workspace": "/workspace/hanrui/syxin_old/Specforge",
+ "world_size": 32,
+ "nnodes": 4,
+ "nproc_per_node": 8,
+ "has_job_collector": true,
+ "user_cmd": [
+  "/workspace/hanrui/syxin_old/launch_train_wrapper.py",
+  "8"
+ ]
+}

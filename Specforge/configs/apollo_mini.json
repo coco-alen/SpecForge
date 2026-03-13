@@ -1,0 +1,8 @@
+{
+    "rank": 1,
+    "proj": "random",
+    "scale_type": "tensor",
+    "scale": 128,
+    "update_proj_gap": 200,
+    "proj_type": "std"
+}
